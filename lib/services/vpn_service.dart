@@ -39,12 +39,15 @@ class VpnService {
   bool _isProxyMode = false;
   bool get isProxyMode => _isProxyMode;
 
+  // Configurable proxy port
+  int proxyPort = 1080;
+
   /// Check if we're on a desktop platform
   static bool get isDesktopPlatform =>
       Platform.isMacOS || Platform.isWindows || Platform.isLinux;
 
-  /// Get the SOCKS proxy address when connected on desktop
-  String get socksProxyAddress => '127.0.0.1:1080';
+  /// Get the SOCKS proxy address when connected
+  String get socksProxyAddress => '127.0.0.1:$proxyPort';
 
   /// Get the last error message
   String? get lastError => _lastError;
@@ -212,6 +215,34 @@ class VpnService {
     }
   }
 
+  /// Find connect.exe for Windows SSH proxy
+  /// Checks bundled location first, then falls back to system PATH
+  Future<String> _findConnectExe() async {
+    // Try bundled location first (relative to executable)
+    final exePath = Platform.resolvedExecutable;
+    final exeDir = File(exePath).parent.path;
+    final bundledPath = '$exeDir\\tools\\connect.exe';
+
+    if (await File(bundledPath).exists()) {
+      print('Using bundled connect.exe: $bundledPath');
+      return bundledPath;
+    }
+
+    // Try to find in system PATH
+    try {
+      final result = await Process.run('where', ['connect.exe']);
+      if (result.exitCode == 0) {
+        final path = (result.stdout as String).trim().split('\n').first;
+        print('Using system connect.exe: $path');
+        return path;
+      }
+    } catch (_) {}
+
+    // Fall back to just 'connect' and hope it's in PATH
+    print('Warning: connect.exe not found, trying PATH...');
+    return 'connect';
+  }
+
   /// Connect on desktop using FFI
   Future<bool> _connectDesktop({
     required String dnsServer,
@@ -330,7 +361,7 @@ class VpnService {
   }
 
   /// Connect SSH tunnel on desktop using DNSTT FFI + system ssh command
-  /// DNSTT creates TCP tunnel on internal port 7001, SSH creates SOCKS5 on port 1080
+  /// DNSTT creates TCP tunnel on internal port 7001, SSH creates SOCKS5 on configured proxy port
   Future<bool> _connectSshTunnelDesktop({
     required String dnsServer,
     required String tunnelDomain,
@@ -391,20 +422,52 @@ class VpnService {
       // Give DNSTT a moment to establish the tunnel
       await Future.delayed(const Duration(seconds: 2));
 
-      // Step 2: Start SSH with dynamic port forwarding on port 1080
-      final bindAddress = '1080';
+      // Step 2: Start SSH with dynamic port forwarding on configured proxy port
+      final bindAddress = '$proxyPort';
 
       // DNSTT creates a SOCKS5 proxy on port 7001, so SSH must use ProxyCommand
       // to connect through the SOCKS5 proxy to the SSH server (via tunnel)
       // The SSH server address should be the actual server hostname/IP that the DNSTT server forwards to
       // Since DNSTT tunnel forwards to the same server running SSH, we connect to localhost:22 through the proxy
-      final proxyCommand = 'nc -X 5 -x 127.0.0.1:7001 %h %p';
+
+      // Platform-specific ProxyCommand
+      String proxyCommand;
+      if (Platform.isWindows) {
+        // Windows: Use bundled connect.exe or fall back to system PATH
+        final connectExePath = await _findConnectExe();
+
+        // Verify connect.exe exists before proceeding
+        if (connectExePath == 'connect') {
+          // Couldn't find bundled or system connect.exe
+          _lastError = 'SSH mode requires connect.exe which was not found.\n'
+              'Please install Git for Windows or place connect.exe in the tools folder.';
+          _currentState = VpnState.error;
+          _isSshTunnelMode = false;
+          _stateController.add(_currentState);
+          ffi.stop();
+          return false;
+        }
+
+        proxyCommand = '"$connectExePath" -S 127.0.0.1:7001 %h %p';
+      } else {
+        // macOS/Linux: Use netcat
+        proxyCommand = 'nc -X 5 -x 127.0.0.1:7001 %h %p';
+      }
       print('Starting SSH tunnel: ssh -D $bindAddress -o ProxyCommand="$proxyCommand" $sshUsername@localhost');
 
       if (sshPassword != null && sshPassword.isNotEmpty) {
-        // Try using sshpass if available
-        final sshpassCheck = await Process.run('which', ['sshpass']);
-        if (sshpassCheck.exitCode == 0) {
+        // Try using sshpass if available (not available on Windows)
+        bool hasSshpass = false;
+        if (!Platform.isWindows) {
+          try {
+            final sshpassCheck = await Process.run('which', ['sshpass']);
+            hasSshpass = sshpassCheck.exitCode == 0;
+          } catch (_) {
+            hasSshpass = false;
+          }
+        }
+
+        if (hasSshpass) {
           _sshProcess = await Process.start('sshpass', [
             '-p', sshPassword,
             'ssh',
@@ -418,7 +481,7 @@ class VpnService {
             '$sshUsername@localhost',
           ]);
         } else {
-          // No sshpass, use expect-style approach with stdin
+          // No sshpass (or Windows), use stdin-based password input
           _sshProcess = await Process.start('ssh', [
             '-D', bindAddress,
             '-o', 'ProxyCommand=$proxyCommand',
@@ -491,7 +554,7 @@ class VpnService {
         return false;
       }
 
-      print('SSH tunnel established on port 1080');
+      print('SSH tunnel established on port $proxyPort');
       _currentState = VpnState.connected;
       _stateController.add(_currentState);
       return true;
@@ -662,7 +725,7 @@ class VpnService {
   }
 
   /// Connect SSH tunnel over DNSTT
-  /// Flow: DNSTT tunnel -> SSH client -> SSH dynamic port forwarding -> local SOCKS5 proxy on port 1080
+  /// Flow: DNSTT tunnel -> SSH client -> SSH dynamic port forwarding -> local SOCKS5 proxy on configured port
   Future<bool> connectSshTunnel({
     String? dnsServer,
     String? tunnelDomain,
